@@ -57,6 +57,7 @@ printf '//go:build linux\n\npackage app\nvar service int\n' > tagged.go
 rg -q 'service2 "example.org/shared/service"' wire_gen.go
 run
 unset GOOS
+rm tagged.go
 cmp expected wire_gen.go
 # 包声明变化，导入方的隐式别名也要重新解析。
 sed 's/package client/package otherclient/' original >first/client.go
