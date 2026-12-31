@@ -20,7 +20,7 @@ rs-wire --version
 rs-wire --help
 ~~~
 
-将 `go env GOBIN` 指向的目录加入 `PATH`。如果该值为空，使用 `$(go env GOPATH)/bin`。固定版本时将 `@latest` 换成已发布的标签，例如 `@v0.1.0`。
+将 `go env GOBIN` 指向的目录加入 `PATH`。如果该值为空，使用 `$(go env GOPATH)/bin`。固定版本时将 `@latest` 换成已发布的标签，例如 `@v0.1.1`。
 
 `--version` 离线显示启动器对应的版本。首次运行 `--help` 或生成代码时，启动器从 GitHub Releases 下载同版本的原生程序，按 `SHA256SUMS` 校验后存入系统用户缓存目录下的 `rs-wire/<版本>/`。再次运行直接使用缓存。生成代码时，Go 仍需能解析项目依赖。
 
@@ -56,7 +56,7 @@ rs-wire ./cmd/server
 go test ./cmd/server
 ~~~
 
-[同包示例](tests/shared/wire.go) · [跨包注入](tests/cross/wire.go) · [接口绑定](tests/bind/wire.go) · [复合类型](tests/composite/wire.go)
+[同包示例](tests/shared/wire.go) · [跨包注入](tests/cross/wire.go) · [接口绑定](tests/bind/wire.go) · [复合类型](tests/composite/wire.go) · [结构体注入](tests/struct/wire.go)
 
 ## 性能基准
 
@@ -102,7 +102,20 @@ rs-wire 通过 `go list -deps -tags=wireinject` 获取包元数据，再用 tree
 
 生成器检查命名接口、方法签名、指针和值接收者，以及常见的嵌入方法。复杂的嵌入歧义、类型别名等仍需由 Go 编译器验证。
 
-当前不做完整 Go 类型检查。`wire.Struct`、`wire.Value`、泛型、类型别名解析和复制注入文件中的其他声明尚未实现。请把普通声明放在正常构建也会编译的文件中。同一入口包里只要有一个注入器依赖不支持的表达式，整个包就会生成失败。
+### 结构体注入
+
+从 `v0.1.1` 起，可在 `wire.Build` 或 `wire.NewSet` 中使用 `wire.Struct`。
+
+~~~go
+wire.Struct(new(Config), "*")           // 注入全部可用字段
+wire.Struct(new(Config), "Host", "Port") // 只注入列出的字段
+~~~
+
+同一个声明可提供 `Config` 和 `*Config`。全字段注入跳过带 `wire:"-"` 标签的字段。按名选择时，未选字段保留零值。跨包注入只能选择导出字段。所选字段的类型必须互不相同，依赖的实例和清理函数由当前注入器复用。
+
+### 其他限制
+
+当前不做完整 Go 类型检查。`wire.Value`、泛型、类型别名解析和复制注入文件中的其他声明尚未实现。请把普通声明放在正常构建也会编译的文件中。同一入口包里只要有一个注入器依赖不支持的表达式，整个包就会生成失败。
 
 ## 验证
 
@@ -119,12 +132,14 @@ sh tests/check.sh "$(command -v wire)" bind
 sh tests/check.sh target/debug/rs-wire bind
 sh tests/check.sh "$(command -v wire)" composite
 sh tests/check.sh target/debug/rs-wire composite
+sh tests/check.sh "$(command -v wire)" struct
+sh tests/check.sh target/debug/rs-wire struct
 sh tests/bind-errors.sh "$(command -v wire)"
 sh tests/bind-errors.sh
 sh tests/errors.sh
 ~~~
 
-四组生成对照命令分别使用原版 Wire 和 rs-wire 运行同包、跨包、接口绑定和复合类型测试。跨包样本包含两个同名 client 包、嵌套集合、共享依赖和失败回滚。绑定错误脚本检查错误绑定是否被拒绝、失败时原文件是否保留。最后一条检查缺失依赖、重复注册、循环依赖、数组长度不匹配和不支持的常量表达式，并核对失败时原文件保持不变。
+五组生成对照命令分别使用原版 Wire 和 rs-wire 运行同包、跨包、接口绑定、复合类型和结构体注入测试。跨包样本包含两个同名 client 包、嵌套集合、共享依赖和失败回滚。绑定错误脚本检查错误绑定是否被拒绝、失败时原文件是否保留。最后一条检查缺失依赖、重复注册、循环依赖、数组长度不匹配和不支持的常量表达式，并核对失败时原文件保持不变。
 
 ## 发布流程
 

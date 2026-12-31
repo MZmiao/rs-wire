@@ -44,3 +44,25 @@ EOF_GO
 reject 'missing provider: [3]int'
 sed 's/\[3\]int/[1 + 1]int/' wire.go > temp && mv temp wire.go
 reject 'unsupported signature'
+cat > input <<'EOF_GO'
+//go:build wireinject
+
+package shared
+import "github.com/google/wire"
+type Config struct { A, B int; Ignore string `wire:"-"`; Self *Config }
+func initConfig(n int) Config { panic(wire.Build(wire.Struct(new(Config), "FIELD"))) }
+EOF_GO
+sed 's/FIELD/Missing/' input > wire.go
+reject 'unknown field'
+sed 's/FIELD/Ignore/' input > wire.go
+reject 'ignored field'
+sed 's/FIELD/*/' input > wire.go
+reject 'multiple fields'
+sed 's/FIELD/Self/' input > wire.go
+reject 'cycle'
+sed 's/new(Config)/new(int)/' input > wire.go
+reject 'not a struct'
+sed 's/n int/n int, c *Config/;s/FIELD/A/' input > wire.go
+reject 'duplicate provider'
+sed 's/n int//;s/FIELD/A/' input > wire.go
+reject 'missing provider'

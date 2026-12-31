@@ -87,6 +87,7 @@ impl Index {
             }
             let mut enqueue = |set: &parse::Members| {
                 pending.extend(set.providers.iter().cloned());
+                pending.extend(set.structs.iter().map(|s| s.ty.clone()));
                 for binding in &set.bindings {
                     pending.push(binding.interface.clone());
                     pending.push(binding.concrete.trim_start_matches('*').to_owned());
@@ -101,13 +102,12 @@ impl Index {
                 enqueue(set.as_ref().map_err(Clone::clone)?);
             } else if let Some(sig) = pkg.funcs.get(&symbol) {
                 for ty in sig.args.iter().map(|(_, t)| t).chain(&sig.results) {
-                    if !ty.starts_with('?') {
-                        pending.extend(ty.split("[#").skip(1).filter_map(|part| {
-                            part.split_once(']').map(|(name, _)| name.to_owned())
-                        }));
-                    }
+                    pending.extend(array_constants(ty));
                 }
             } else if let Some(info) = pkg.types.get(&symbol) {
+                for field in info.fields.iter().flatten().filter(|f| !f.ignored) {
+                    pending.extend(array_constants(&field.ty));
+                }
                 pending.extend(
                     info.embedded
                         .iter()
@@ -116,22 +116,36 @@ impl Index {
                 );
             }
         }
-        for sig in pkg.funcs.values_mut() {
-            for ty in sig.args.iter_mut().map(|(_, t)| t).chain(&mut sig.results) {
-                while let Some(start) = ty.find("[#") {
-                    let Some((name, _)) = ty[start + 2..].split_once(']') else {
-                        break;
-                    };
-                    let Some(size) = pkg.lengths.get(name) else {
-                        ty.insert(0, '?');
-                        break;
-                    };
-                    ty.replace_range(start + 1..start + 2 + name.len(), size);
-                }
+        let signatures = pkg
+            .funcs
+            .values_mut()
+            .flat_map(|sig| sig.args.iter_mut().map(|(_, t)| t).chain(&mut sig.results));
+        let fields = pkg
+            .types
+            .values_mut()
+            .filter_map(|info| info.fields.as_mut())
+            .flatten()
+            .map(|f| &mut f.ty);
+        for ty in signatures.chain(fields) {
+            while let Some(start) = ty.find("[#") {
+                let Some((name, _)) = ty[start + 2..].split_once(']') else {
+                    break;
+                };
+                let Some(size) = pkg.lengths.get(name) else {
+                    ty.insert(0, '?');
+                    break;
+                };
+                ty.replace_range(start + 1..start + 2 + name.len(), size);
             }
         }
         Ok(pkg)
     }
+}
+
+fn array_constants(ty: &str) -> impl Iterator<Item = String> + '_ {
+    ty.split("[#")
+        .skip(1)
+        .filter_map(|part| part.split_once(']').map(|(name, _)| name.to_owned()))
 }
 
 pub struct Imports<'a> {

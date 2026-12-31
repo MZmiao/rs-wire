@@ -41,7 +41,7 @@ jobs:
           rustup update stable --no-self-update
           cargo +stable fmt --check
           cargo +stable build --locked
-          for fixture in shared cross bind composite; do
+          for fixture in shared cross bind composite struct; do
             sh tests/check.sh target/debug/rs-wire "$fixture"
           done
           if ! command -v rg; then sudo apt-get update && sudo apt-get install -y ripgrep; fi

@@ -150,6 +150,19 @@ impl Scope<'_> {
 pub struct Members {
     pub providers: Vec<String>,
     pub bindings: Vec<Binding>,
+    pub structs: Vec<StructProvider>,
+}
+
+pub struct StructProvider {
+    pub ty: String,
+    pub pointer: String,
+    pub names: Vec<String>,
+}
+
+pub struct Field {
+    pub name: String,
+    pub ty: String,
+    pub ignored: bool,
 }
 
 pub struct Binding {
@@ -160,17 +173,18 @@ pub struct Binding {
 #[derive(Default)]
 pub struct TypeInfo {
     pub interface: bool,
+    pub fields: Option<Vec<Field>>,
     pub methods: HashMap<String, String>,
     pub embedded: Vec<String>,
 }
 
-fn bind_type(node: Node, src: &str, scope: &Scope) -> Result<String, String> {
+fn provider_type(node: Node, src: &str, scope: &Scope, op: &str) -> Result<String, String> {
     let text = |n: Node| &src[n.byte_range()];
     let expr = text(node);
     let ty = if node.child_by_field_name("function").map(text) == Some("new") {
         let args = children(node.child_by_field_name("arguments").unwrap());
         if args.len() != 1 {
-            return Err(format!("invalid wire.Bind argument: {expr}"));
+            return Err(format!("invalid wire.{op} argument: {expr}"));
         }
         text(args[0])
     } else if let Some(ty) = expr
@@ -179,11 +193,11 @@ fn bind_type(node: Node, src: &str, scope: &Scope) -> Result<String, String> {
     {
         ty
     } else {
-        return Err(format!("unsupported wire.Bind argument: {expr}"));
+        return Err(format!("unsupported wire.{op} argument: {expr}"));
     };
     let ty = scope.ty(ty);
     if ty.starts_with('?') {
-        return Err(format!("unsupported wire.Bind type: {expr}"));
+        return Err(format!("unsupported wire.{op} type: {expr}"));
     }
     Ok(ty)
 }
@@ -191,18 +205,40 @@ fn bind_type(node: Node, src: &str, scope: &Scope) -> Result<String, String> {
 fn members(call: Node, src: &str, scope: &Scope, alias: &str) -> Result<Members, String> {
     let mut set = Members::default();
     let bind = format!("{alias}.Bind");
+    let structure = format!("{alias}.Struct");
     for n in children(call.child_by_field_name("arguments").unwrap()) {
         let expr = &src[n.byte_range()];
-        if n.child_by_field_name("function")
-            .is_some_and(|f| src[f.byte_range()] == bind)
-        {
+        let function = n
+            .child_by_field_name("function")
+            .map(|f| &src[f.byte_range()]);
+        if function == Some(structure.as_str()) {
+            let args = children(n.child_by_field_name("arguments").unwrap());
+            let (target, fields) = args
+                .split_first()
+                .ok_or("wire.Struct requires a struct type")?;
+            let ty = provider_type(*target, src, scope, "Struct")?;
+            let mut names = Vec::new();
+            for field in fields {
+                let value = &src[field.byte_range()];
+                let name = value
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .ok_or("wire.Struct requires quoted field names")?;
+                names.push(name.to_owned());
+            }
+            set.structs.push(StructProvider {
+                pointer: format!("*{ty}"),
+                ty,
+                names,
+            });
+        } else if function == Some(bind.as_str()) {
             let args = children(n.child_by_field_name("arguments").unwrap());
             let [i, c] = args.as_slice() else {
                 return Err("wire.Bind takes exactly two arguments".into());
             };
             set.bindings.push(Binding {
-                interface: bind_type(*i, src, scope)?,
-                concrete: bind_type(*c, src, scope)?,
+                interface: provider_type(*i, src, scope, "Bind")?,
+                concrete: provider_type(*c, src, scope, "Bind")?,
             });
         } else if matches!(n.kind(), "identifier" | "selector_expression")
             && expr.matches('.').count() <= 1
@@ -379,16 +415,36 @@ pub fn parse(
                             }
                         }
                         "struct_type" => {
+                            let mut fields = Vec::new();
                             for field in children(ty).into_iter().flat_map(children) {
-                                if field.child_by_field_name("name").is_none() {
-                                    let mut t =
-                                        scope.ty(text(field.child_by_field_name("type").unwrap()));
+                                let node = field.child_by_field_name("type").unwrap();
+                                let mut ty = scope.signature_type(node, src);
+                                let mut names: Vec<_> = field
+                                    .children_by_field_name("name", &mut field.walk())
+                                    .map(text)
+                                    .collect();
+                                if names.is_empty() {
                                     if text(field).starts_with('*') {
-                                        t.insert(0, '*');
+                                        ty.insert(0, '*');
                                     }
-                                    info.embedded.push(t);
+                                    info.embedded.push(ty.clone());
+                                    names.push(text(node).rsplit('.').next().unwrap());
+                                }
+                                let ignored = field.child_by_field_name("tag").is_some_and(|tag| {
+                                    text(tag)
+                                        .trim_matches('`')
+                                        .split_whitespace()
+                                        .any(|t| t == r#"wire:"-""#)
+                                });
+                                for name in names {
+                                    fields.push(Field {
+                                        name: name.into(),
+                                        ty: ty.clone(),
+                                        ignored,
+                                    });
                                 }
                             }
+                            info.fields = Some(fields);
                         }
                         _ => {}
                     }

@@ -1,5 +1,5 @@
 use crate::packages::{Imports, Index};
-use crate::parse::{Binding, Members, Package, Signature};
+use crate::parse::{Binding, Field, Members, Package, Signature, StructProvider};
 use std::collections::{HashMap, HashSet};
 
 type Result<T> = std::result::Result<T, String>;
@@ -88,12 +88,70 @@ impl Package {
     }
 }
 
+impl StructProvider {
+    fn inputs<'a>(&self, pkg: &'a Package) -> Result<Vec<&'a Field>> {
+        let fields = pkg
+            .types
+            .get(&self.ty)
+            .and_then(|t| t.fields.as_ref())
+            .ok_or_else(|| format!("wire.Struct: {} is not a struct", self.ty))?;
+        let selected: Vec<_> = if self.names == ["*"] {
+            fields.iter().filter(|f| !f.ignored).collect()
+        } else {
+            let mut selected = Vec::new();
+            for name in &self.names {
+                let field = fields
+                    .iter()
+                    .find(|f| f.name == *name)
+                    .or_else(|| fields.iter().find(|f| f.name.eq_ignore_ascii_case(name)))
+                    .ok_or_else(|| format!("wire.Struct: unknown field {}.{name}", self.ty))?;
+                if field.ignored {
+                    return Err(format!("wire.Struct: ignored field {}.{name}", self.ty));
+                }
+                selected.push(field);
+            }
+            selected
+        };
+        let mut seen = HashSet::new();
+        for field in &selected {
+            if field.name == "_"
+                || (self.ty.contains('.') && !field.name.starts_with(char::is_uppercase))
+            {
+                return Err(format!(
+                    "wire.Struct: inaccessible field {}.{}",
+                    self.ty, field.name
+                ));
+            }
+            if field.ty.starts_with('?') {
+                return Err(format!(
+                    "wire.Struct: unsupported field type {}.{}",
+                    self.ty, field.name
+                ));
+            }
+            if !seen.insert(&field.ty) {
+                return Err(format!(
+                    "wire.Struct: {} has multiple fields of type {}",
+                    self.ty, field.ty
+                ));
+            }
+        }
+        Ok(selected)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Provider<'a> {
+    Function(&'a str),
+    Struct(&'a StructProvider),
+}
+
 struct Plan<'a, 'b> {
     imports: &'b mut Imports<'a>,
     result: String,
     pkg: &'a Package,
     target: Output<'a>,
-    providers: HashMap<&'a str, &'a str>,
+    providers: HashMap<&'a str, Provider<'a>>,
+    struct_fields: HashMap<&'a str, Vec<&'a Field>>,
     bindings: HashMap<&'a str, &'a str>,
     values: HashMap<&'a str, String>,
     visiting: HashSet<&'a str>,
@@ -102,6 +160,16 @@ struct Plan<'a, 'b> {
 }
 
 impl<'a> Plan<'a, '_> {
+    fn provide(&mut self, ty: &'a str, provider: Provider<'a>) -> Result<()> {
+        if self.values.contains_key(ty)
+            || self.bindings.contains_key(ty)
+            || self.providers.insert(ty, provider).is_some()
+        {
+            return Err(format!("duplicate provider: {ty}"));
+        }
+        Ok(())
+    }
+
     fn register(
         &mut self,
         set: &'a Members,
@@ -122,14 +190,18 @@ impl<'a> Plan<'a, '_> {
                     .get(name)
                     .ok_or_else(|| format!("unknown provider: {name}"))?;
                 let ty = output(name, sig)?.ty;
-                if self.values.contains_key(ty)
-                    || self.bindings.contains_key(ty)
-                    || self.providers.insert(ty, name).is_some()
-                {
-                    return Err(format!("duplicate provider: {ty}"));
-                }
+                self.provide(ty, Provider::Function(name))?;
                 available.insert(ty);
             }
+        }
+        for spec in &set.structs {
+            let fields = spec.inputs(self.pkg)?;
+            let provider = Provider::Struct(spec);
+            for ty in [spec.ty.as_str(), spec.pointer.as_str()] {
+                self.provide(ty, provider)?;
+                available.insert(ty);
+            }
+            self.struct_fields.insert(&spec.ty, fields);
         }
         for binding in &set.bindings {
             self.pkg.check_binding(binding)?;
@@ -171,16 +243,38 @@ impl<'a> Plan<'a, '_> {
         if !self.visiting.insert(ty) {
             return Err(format!("dependency cycle: {ty}"));
         }
-        if let Some(&concrete) = self.bindings.get(ty) {
-            let v = self.resolve(concrete)?;
-            self.visiting.remove(ty);
-            self.values.insert(ty, v.clone());
-            return Ok(v);
-        }
-        let name = *self
-            .providers
-            .get(ty)
-            .ok_or_else(|| format!("missing provider: {ty}"))?;
+        let value = if let Some(&concrete) = self.bindings.get(ty) {
+            self.resolve(concrete)?
+        } else {
+            match self
+                .providers
+                .get(ty)
+                .copied()
+                .ok_or_else(|| format!("missing provider: {ty}"))?
+            {
+                Provider::Function(name) => self.construct(name)?,
+                Provider::Struct(spec) => {
+                    let mut entries = Vec::new();
+                    for field in self.struct_fields[spec.ty.as_str()].clone() {
+                        entries.push(format!("{}: {}", field.name, self.resolve(&field.ty)?));
+                    }
+                    let value = format!("wireValue{}", self.values.len());
+                    let addr = if ty == spec.pointer { "&" } else { "" };
+                    let name = self.imports.render(&spec.ty)?;
+                    self.body.push_str(&format!(
+                        "{value} := {addr}{name}{{{}}}\n",
+                        entries.join(", ")
+                    ));
+                    value
+                }
+            }
+        };
+        self.visiting.remove(ty);
+        self.values.insert(ty, value.clone());
+        Ok(value)
+    }
+
+    fn construct(&mut self, name: &str) -> Result<String> {
         let sig = &self.pkg.funcs[name];
         let out = output(name, sig)?;
         if out.error && !self.target.error || out.cleanup && !self.target.cleanup {
@@ -222,8 +316,6 @@ return zero{nil}, wireErr
         if out.cleanup {
             self.cleanups.push(cleanup);
         }
-        self.visiting.remove(ty);
-        self.values.insert(ty, value.clone());
         Ok(value)
     }
 }
@@ -259,6 +351,7 @@ package {package}
             target,
             providers: HashMap::new(),
             bindings: HashMap::new(),
+            struct_fields: HashMap::new(),
             values: HashMap::new(),
             visiting: HashSet::new(),
             cleanups: vec![],
