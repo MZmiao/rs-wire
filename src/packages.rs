@@ -1,3 +1,4 @@
+use crate::cache::Cache;
 use crate::parse::{self, Package};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -6,12 +7,16 @@ use std::{
     process::Command,
 };
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Source {
     pub name: String,
-    dir: PathBuf,
+    pub dir: PathBuf,
+    pub module: Option<PathBuf>,
     files: Vec<String>,
+    imports: Vec<String>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Index {
     pub root: String,
     pub sources: HashMap<String, Source>,
@@ -26,7 +31,7 @@ impl Index {
                 "-tags=wireinject",
                 "-deps",
                 "-f",
-                "{{.DepOnly}}	{{.ImportPath}}	{{.Name}}	{{.Dir}}{{range .GoFiles}}	{{.}}{{end}}",
+                r#"{{.DepOnly}}	{{.ImportPath}}	{{.Name}}	{{.Dir}}	{{if not .Standard}}{{if .Module}}{{if or .Module.Main (and .Module.Replace (not .Module.Replace.Version))}}{{.Module.GoMod}}{{end}}{{end}}{{end}}	{{join .Imports " "}}{{range .GoFiles}}	{{.}}{{end}}"#,
                 ".",
             ])
             .output()?;
@@ -47,6 +52,13 @@ impl Index {
                 Source {
                     name: fields.next().ok_or("missing package name")?.into(),
                     dir: fields.next().ok_or("missing directory")?.into(),
+                    module: fields.next().filter(|s| !s.is_empty()).map(PathBuf::from),
+                    imports: fields
+                        .next()
+                        .ok_or("missing imports")?
+                        .split_whitespace()
+                        .map(String::from)
+                        .collect(),
                     files: fields.map(String::from).collect(),
                 },
             );
@@ -57,7 +69,7 @@ impl Index {
         })
     }
 
-    pub fn load(&self) -> Result<Package, String> {
+    pub fn load(&self, cache: &mut Cache) -> Result<Package, String> {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_go::LANGUAGE.into())
@@ -78,12 +90,30 @@ impl Index {
                     .sources
                     .get(path)
                     .ok_or_else(|| format!("unknown package: {path}"))?;
-                for file in &source.files {
-                    let src = fs::read_to_string(source.dir.join(file))
-                        .map_err(|e| format!("{path}/{file}: {e}"))?;
-                    parse::parse(&mut pkg, &mut parser, &src, self, path, file)
-                        .map_err(|e| format!("{path}/{file}: {e}"))?;
-                }
+                let files = source
+                    .files
+                    .iter()
+                    .map(|file| {
+                        let src = fs::read_to_string(source.dir.join(file))
+                            .map_err(|e| format!("{path}/{file}: {e}"))?;
+                        Ok((file, src))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let imports = source
+                    .imports
+                    .iter()
+                    .map(|p| (p, self.sources.get(p).map(|s| &s.name)))
+                    .collect::<Vec<_>>();
+                let key = (&source.dir, path, path == self.root);
+                let parsed = cache.package(key, (key, &files, imports), || {
+                    let mut part = Package::default();
+                    for (file, src) in &files {
+                        parse::parse(&mut part, &mut parser, src, self, path, file)
+                            .map_err(|e| format!("{path}/{file}: {e}"))?;
+                    }
+                    Ok(part)
+                })?;
+                pkg.merge(parsed);
             }
             let mut enqueue = |set: &parse::Members| {
                 pending.extend(set.providers.iter().cloned());
@@ -131,6 +161,7 @@ impl Index {
                 );
             }
         }
+        cache.report();
         let signatures = pkg
             .funcs
             .values_mut()

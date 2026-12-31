@@ -20,7 +20,7 @@ rs-wire --version
 rs-wire --help
 ~~~
 
-将 `go env GOBIN` 指向的目录加入 `PATH`。如果该值为空，使用 `$(go env GOPATH)/bin`。固定版本时将 `@latest` 换成已发布的标签，例如 `@v0.1.2`。
+将 `go env GOBIN` 指向的目录加入 `PATH`。如果该值为空，使用 `$(go env GOPATH)/bin`。固定版本时将 `@latest` 换成已发布的标签，例如 `@v0.2.0`。
 
 `--version` 离线显示启动器对应的版本。首次运行 `--help` 或生成代码时，启动器从 GitHub Releases 下载同版本的原生程序，按 `SHA256SUMS` 校验后存入系统用户缓存目录下的 `rs-wire/<版本>/`。再次运行直接使用缓存。生成代码时，Go 仍需能解析项目依赖。
 
@@ -44,7 +44,7 @@ rs-wire --version
 在已有 [Google Wire](https://github.com/google/wire) 声明的 Go 项目中运行。保留项目对 `github.com/google/wire` 的依赖，生成时无需安装 `wire` 命令。
 
 > [!IMPORTANT]
-> 生成成功后，rs-wire 会覆盖目标包的 `wire_gen.go`。首次试用前先保存现有文件，生成后检查差异并运行包测试。
+> 生成内容有变化时，rs-wire 会覆盖目标包的 `wire_gen.go`。首次试用前先保存现有文件，生成后检查差异并运行包测试。
 
 ~~~sh
 # 在包含注入器的目录中
@@ -58,39 +58,74 @@ go test ./cmd/server
 
 [同包示例](tests/shared/wire.go) · [跨包注入](tests/cross/wire.go) · [接口绑定](tests/bind/wire.go) · [复合类型](tests/composite/wire.go) · [结构体注入](tests/struct/wire.go)
 
+### 增量缓存
+
+从 `v0.2.0` 起默认启用两级缓存。
+
+~~~sh
+# 查看本次复用和重新解析的包数
+RS_WIRE_CACHE_STATS=1 rs-wire ./cmd/server
+
+# 为单次运行指定缓存目录或禁用缓存
+RS_WIRE_CACHE_DIR="$HOME/.cache/rs-wire-local" rs-wire ./cmd/server
+RS_WIRE_CACHE_DIR=off rs-wire ./cmd/server
+
+# 仅关闭包图缓存，继续复用解析索引
+RS_WIRE_L2=off rs-wire ./cmd/server
+~~~
+
+- **L2 包图**按入口目录保存 `go list -deps -tags=wireinject` 的结果。每次用 `go env` 确认构建环境，检查模块和工作区配置、本地包的文件列表、构建约束、包名及导入。命中时显示 `metadata hit`，跳过 `go list`。常规函数体和构造函数改名通常只影响 L1。新增文件、改变导入或切换构建目标时会重新加载包图。文件头含块注释或原始字符串时，保守地比较整个文件。
+- **L1 解析索引**按生成器二进制、包目录、导入路径和入口角色隔离。文件名、文件内容或直接导入的包名变化时，重新解析对应包。多个入口可共享依赖包索引。统计中的 `hits` 和 `misses` 仅指 L1。
+
+每次运行仍会求解依赖并执行 `gofmt`。输出内容相同时保留 `wire_gen.go` 的修改时间。标准库和已下载的版本化模块按工具链和模块版本复用，直接修改这些目录后请禁用缓存重新生成。使用 vendor、`-overlay`、`-modfile` 或无法确定模块环境时回退到 `go list`。缓存首次建立和失效时会有额外扫描开销。
+
+缓存保存在系统用户缓存下的 `rs-wire/index`，与启动器下载目录分开。macOS 使用 `~/Library/Caches`，Linux 使用 `$XDG_CACHE_HOME` 或 `~/.cache`，Windows 使用 `%LOCALAPPDATA%`。索引可能包含源码声明和表达式，请使用个人缓存目录。删除索引后会自动重建。缓存无法读写或反序列化时，生成器会重新解析源文件。
+
 ### 生成文件风格
 
 从 `v0.1.2` 起，以 Google Wire v0.7.0 的输出为对照。生成文件沿用原版文件头、构建标签、导入分组、注入器注释和 `//go:generate` 指令。运行 `go generate` 仍会调用 Google Wire；要使用 Rust 生成器，请直接执行 `rs-wire`。
 
 生成器还会保留匿名导入，复制注入文件里的普通函数、方法、类型、常量和变量。没有注入器时，命令成功退出并保留原文件。需要自定义文件头时运行 `rs-wire -header_file ./header.txt ./cmd/server`。
 
-`v0.1.2` 通过了 [Google Wire v0.7.0 官方测试集](https://github.com/google/wire/tree/v0.7.0/internal/wire/testdata) 的 70 个案例。42 个正例的生成文件逐字节一致，另一个正例无需生成文件。43 个正例的运行输出一致，27 个反例均返回错误并保留已有文件。错误文案不要求逐字一致。
+`v0.2.0` 通过了 [Google Wire v0.7.0 官方测试集](https://github.com/google/wire/tree/v0.7.0/internal/wire/testdata) 的 70 个案例。42 个正例的生成文件逐字节一致，另一个正例无需生成文件。43 个正例的运行输出一致，27 个反例均返回错误并保留已有文件。错误文案不要求逐字一致。
 
 ## 性能基准
 
-在一个含 **3 个注入入口、30 次构造函数调用** 的 Go 包中，rs-wire 的生成耗时中位数为 **370 毫秒**，Google Wire 在同一任务上耗时约为其 **7.68 倍**。进程树的峰值 RSS 中位数降低 **95.7%**。
+### Google Wire v0.7.0 与 rs-wire v0.2.0
 
-| 指标 | Google Wire v0.7.0 | rs-wire 0.1.0 | 降幅 |
-| --- | ---: | ---: | ---: |
-| 生成耗时 | 2.840 秒 | 0.370 秒 | 87.0% |
-| 峰值 RSS | 1,112.92 MiB | 47.56 MiB | 95.7% |
-| CPU 时间 | 5.097 秒 | 0.446 秒 | 91.3% |
+在两个匿名 Go 包上，每次先移除 `wire_gen.go`，再分别启动两款工具重新生成。**两边输出逐字节一致**。下表是每种场景 5 轮的中位数，括号内为耗时范围。
 
-[七轮逐次测量数据](docs/benchmark.csv) · 表中数值为中位数，降幅按未舍入数据计算。
+| 样本 | 工具及缓存状态 | 生成耗时（毫秒） | 峰值 RSS（MiB） |
+| --- | --- | ---: | ---: |
+| A · 3 个注入器 | Google Wire | 2,486.60（2,379.93–2,517.60） | 1,244.86 |
+| A | rs-wire 空缓存 | 385.83（381.05–398.28） | 50.83 |
+| A | rs-wire 热缓存 | **56.83**（56.66–57.22） | **12.23** |
+| B · 1 个注入器 | Google Wire | 2,524.62（2,387.72–2,607.41） | 1,253.78 |
+| B | rs-wire 空缓存 | 399.71（396.88–448.52） | 51.17 |
+| B | rs-wire 热缓存 | **58.82**（56.78–63.51） | **12.38** |
+
+这两个样本中，Google Wire 耗时是 rs-wire 空缓存的 **6.3–6.4 倍**，是热缓存的 **42.9–43.8 倍**。空缓存指使用新的 rs-wire 缓存目录，Go 和操作系统缓存均保留。热缓存命中后跳过 `go list` 和未修改包的源码解析，仍会求解依赖、格式化并写回缺失的文件。
+
+### 从 v0.1.2 升级
+
+另取 8 个包（含上面的 A、B），共 129 个注入器，保留上次生成文件。无改动重复生成时，各包耗时中位数之和从 **6.729 秒降至 0.928 秒**。下表单列其中一个含 49 个注入器的包，展示缓存失效的代价。
+
+| 样本 H · 生成耗时中位数 | v0.1.2 | v0.2.0 |
+| --- | ---: | ---: |
+| 首次建立缓存 | 1,045.92 ms | 1,140.19 ms |
+| 无改动重跑 | 1,045.10 ms | 152.64 ms |
+| 修改构造函数名 | 1,062.17 ms | 161.49 ms |
+| 增删 Go 文件 | 1,050.82 ms | 353.20 ms |
+
+首次建立索引有额外开销。修改构造函数名后，样本 H 复用了包图和 53 个包的解析结果，仅重新解析 1 个包。增删 Go 文件时需再次运行 `go list`。旧版没有 rs-wire 缓存，表中第一行是同场对照。
 
 ### 测量方法
 
-- **环境**：Apple M1 Pro，8 核，16 GiB，macOS arm64，Go 1.24.6，Rust 1.101.0。rs-wire 使用 Release 构建。两边均设置 `GOMAXPROCS=2` 和 `GOMEMLIMIT=2560MiB`。
-- **流程**：保留 Go 和系统缓存，预热后交替串行运行，每款工具各 7 次。每次先移除副本中的生成文件，再启动新进程。计时包含包加载、生成和写盘，排除编译工具及测试的时间。
-- **波动**：Google Wire 耗时 2.640 至 2.943 秒，rs-wire 耗时 0.357 至 0.385 秒。约每 5 毫秒采样一次进程组 RSS，包含 `go list` 等子进程。采样可能错过短时峰值，共享页可能重复计数。
-- **校验**：两份生成代码均通过该包的测试。每轮核对构造函数名称和调用顺序，并检查同一工具的输出是否稳定。样本源码未公开，仓库内的示例用于功能验证。
+- Apple M1 Pro，8 核，16 GiB，macOS arm64，Go 1.24.6，Rust 1.101.0。使用原生 Release 二进制，设置 `GOMAXPROCS=2` 和 `GOMEMLIMIT=2560MiB`。
+- 预热后串行测量，每个场景各 5 轮。计时从启动进程到生成结束，不含安装、下载、编译工具或运行包测试。约每 3 毫秒采样进程组 RSS，包含子进程。短时峰值可能被漏采，共享页可能重复计数。
+- 样本源码未公开。不同项目的依赖图、缓存命中率和类型检查范围会影响耗时。建议在项目副本中比较输出并运行包测试。
 
-### 性能提示
-
-rs-wire 通过 `go list -deps -tags=wireinject` 获取包元数据，再用 tree-sitter-go 解析入口包和依赖注入涉及的源码。本次采样中，rs-wire 的进程树内存峰值出现在 `go list` 运行期间。
-
-> [!NOTE]
-> 以上结果来自单个包的预热测试。项目规模、依赖图和 Go 缓存状态都会影响结果。rs-wire 只检查部分 Go 类型规则，两款工具的检查范围有差异。评估自己的项目时，请使用 Release 构建，并先确认两份生成代码都通过测试。
+[本次 150 条匿名测量记录](docs/benchmark-v0.2.0.csv) · [v0.1.0 历史数据](docs/benchmark.csv)
 
 ## 兼容范围
 
@@ -145,6 +180,8 @@ wire.FieldsOf(new(*Config), "Host", "Port")
 go test -p=2 ./cmd/rs-wire
 cargo build --locked
 sh tests/style.sh
+sh tests/cache.sh
+sh tests/metadata.sh
 sh tests/upstream.sh
 sh tests/check.sh target/debug/rs-wire sideeffect
 sh tests/check.sh "$(command -v wire)"

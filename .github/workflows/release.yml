@@ -45,6 +45,8 @@ jobs:
             sh tests/check.sh target/debug/rs-wire "$fixture"
           done
           if ! command -v rg; then sudo apt-get update && sudo apt-get install -y ripgrep; fi
+          sh tests/cache.sh
+          sh tests/metadata.sh
           sh tests/errors.sh
           sh tests/bind-errors.sh
           sh tests/upstream.sh

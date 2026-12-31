@@ -1,4 +1,6 @@
+mod cache;
 mod generate;
+mod metadata;
 mod names;
 mod packages;
 mod parse;
@@ -35,8 +37,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("usage: rs-wire [-header_file path] [package-directory]".into()),
     };
     let dir = Path::new(dir);
-    let index = packages::Index::list(dir)?;
-    let pkg = index.load()?;
+    let mut cache = cache::Cache::new();
+    let index = metadata::load(dir, &cache)?;
+    let pkg = index.load(&mut cache)?;
     if pkg.injectors.is_empty() {
         return Ok(());
     }
@@ -51,6 +54,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("gofmt failed".into());
     }
     let path = dir.join("wire_gen.go");
+    if fs::read(&path).is_ok_and(|data| data == formatted.stdout) {
+        eprintln!("rs-wire: unchanged {}", path.display());
+        return Ok(());
+    }
     fs::write(&path, formatted.stdout)?;
     eprintln!("rs-wire: wrote {}", path.display());
     Ok(())

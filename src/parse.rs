@@ -1,8 +1,9 @@
 use crate::packages::Index;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Package {
     pub variables: HashMap<String, ValueType>,
     pub lengths: HashMap<String, String>,
@@ -15,6 +16,7 @@ pub struct Package {
     pub types: HashMap<String, TypeInfo>,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Injector {
     pub name: String,
     pub set: Members,
@@ -22,6 +24,7 @@ pub struct Injector {
     pub doc: String,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Declaration {
     pub file: String,
     pub text: String,
@@ -29,6 +32,7 @@ pub struct Declaration {
     pub references: Vec<(std::ops::Range<usize>, String)>,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Signature {
     pub variadic: bool,
     pub args: Vec<(String, String)>,
@@ -168,7 +172,7 @@ impl Scope<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Members {
     pub providers: Vec<String>,
     pub bindings: Vec<Binding>,
@@ -177,12 +181,14 @@ pub struct Members {
     pub values: Vec<Value>,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct StructProvider {
     pub ty: String,
     pub pointer: String,
     pub names: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Field {
     pub name: String,
     pub ty: String,
@@ -190,12 +196,13 @@ pub struct Field {
     pub address: String,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Binding {
     pub interface: String,
     pub concrete: String,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct TypeInfo {
     pub interface: bool,
     pub underlying: String,
@@ -717,6 +724,7 @@ fn declaration(decl: Node, src: &str, scope: &Scope, file: &str) -> Declaration 
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum ValueType {
     Known(String),
     Variable(String),
@@ -763,6 +771,7 @@ impl ValueType {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Value {
     pub ty: ValueType,
     pub interface: Option<String>,
@@ -854,4 +863,18 @@ fn is_key(n: Node) -> bool {
     n.parent()
         .and_then(|p| p.parent())
         .is_some_and(|p| p.kind() == "keyed_element" && p.child_by_field_name("key") == n.parent())
+}
+
+impl Package {
+    pub fn merge(&mut self, other: Self) {
+        self.variables.extend(other.variables);
+        self.lengths.extend(other.lengths);
+        self.funcs.extend(other.funcs);
+        self.sets.extend(other.sets);
+        self.injectors.extend(other.injectors);
+        self.anonymous.extend(other.anonymous);
+        self.reserved.extend(other.reserved);
+        self.declarations.extend(other.declarations);
+        self.types.extend(other.types);
+    }
 }
