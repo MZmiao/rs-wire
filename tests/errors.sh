@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+bin=$PWD/target/debug/rs-wire
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp tests/shared/*.go "$work/"
+cd "$work"
+export GOWORK=off GOMAXPROCS=2 GOMEMLIMIT=2560MiB
+go mod init example.org/shared
+go mod edit -require=github.com/google/wire@v0.7.0
+go mod download github.com/google/wire
+printf '//go:build !wireinject
+
+package shared
+' > original
+cp original wire_gen.go
+reject() {
+  if "$bin" 2>log; then exit 1; fi
+  rg -F "$1" log
+  cmp original wire_gen.go
+}
+cp wire.go input
+sed 's/newClient, //' input > wire.go
+reject 'missing provider'
+sed 's/newClient, /newClient, newClient, /' input > wire.go
+reject 'duplicate provider'
+sed 's/newClient, /providers, /' input > wire.go
+reject 'cycle'
+cp input wire.go
+sed 's/newClient()/newClient(s *Store)/' service.go > temp && mv temp service.go
+reject 'cycle'
+mkdir arrays
+cp original wire_gen.go arrays/
+cd arrays
+cat > wire.go <<'EOF_GO'
+//go:build wireinject
+
+package shared
+import "github.com/google/wire"
+func provide() [2]int { return [2]int{} }
+func consume(ids [3]int) int { return ids[0] }
+func initSize() int { panic(wire.Build(provide, consume)) }
+EOF_GO
+reject 'missing provider: [3]int'
+sed 's/\[3\]int/[1 + 1]int/' wire.go > temp && mv temp wire.go
+reject 'unsupported signature'

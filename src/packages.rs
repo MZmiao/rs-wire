@@ -1,0 +1,176 @@
+use crate::parse::{self, Package};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+pub struct Source {
+    pub name: String,
+    dir: PathBuf,
+    files: Vec<String>,
+}
+
+pub struct Index {
+    pub root: String,
+    pub sources: HashMap<String, Source>,
+}
+
+impl Index {
+    pub fn list(dir: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let list = Command::new("go")
+            .current_dir(dir)
+            .args([
+                "list",
+                "-tags=wireinject",
+                "-deps",
+                "-f",
+                "{{.DepOnly}}	{{.ImportPath}}	{{.Name}}	{{.Dir}}{{range .GoFiles}}	{{.}}{{end}}",
+                ".",
+            ])
+            .output()?;
+        if !list.status.success() {
+            return Err(String::from_utf8_lossy(&list.stderr).into_owned().into());
+        }
+        let mut sources = HashMap::new();
+        let mut root = None;
+        for line in String::from_utf8(list.stdout)?.lines() {
+            let mut fields = line.split('\t');
+            let dep = fields.next();
+            let path = fields.next().ok_or("missing import path")?;
+            if dep == Some("false") {
+                root = Some(path.to_owned());
+            }
+            sources.insert(
+                path.to_owned(),
+                Source {
+                    name: fields.next().ok_or("missing package name")?.into(),
+                    dir: fields.next().ok_or("missing directory")?.into(),
+                    files: fields.map(String::from).collect(),
+                },
+            );
+        }
+        Ok(Self {
+            root: root.ok_or("empty package")?,
+            sources,
+        })
+    }
+
+    pub fn load(&self) -> Result<Package, String> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_go::LANGUAGE.into())
+            .map_err(|e| e.to_string())?;
+        let mut pkg = Package::default();
+        let mut seen = HashSet::new();
+        let mut loaded = HashSet::new();
+        let mut pending = vec![String::new()];
+        while let Some(symbol) = pending.pop() {
+            if !seen.insert(symbol.clone()) {
+                continue;
+            }
+            let path = symbol
+                .rsplit_once('.')
+                .map_or(self.root.as_str(), |(p, _)| p);
+            if loaded.insert(path.to_owned()) {
+                let source = self
+                    .sources
+                    .get(path)
+                    .ok_or_else(|| format!("unknown package: {path}"))?;
+                for file in &source.files {
+                    let src = fs::read_to_string(source.dir.join(file))
+                        .map_err(|e| format!("{path}/{file}: {e}"))?;
+                    parse::parse(&mut pkg, &mut parser, &src, self, path)
+                        .map_err(|e| format!("{path}/{file}: {e}"))?;
+                }
+            }
+            let mut enqueue = |set: &parse::Members| {
+                pending.extend(set.providers.iter().cloned());
+                for binding in &set.bindings {
+                    pending.push(binding.interface.clone());
+                    pending.push(binding.concrete.trim_start_matches('*').to_owned());
+                }
+            };
+            if symbol.is_empty() {
+                for (_, set) in &pkg.injectors {
+                    enqueue(set);
+                }
+                pending.extend(pkg.injectors.iter().map(|(name, _)| name.clone()));
+            } else if let Some(set) = pkg.sets.get(&symbol) {
+                enqueue(set.as_ref().map_err(Clone::clone)?);
+            } else if let Some(sig) = pkg.funcs.get(&symbol) {
+                for ty in sig.args.iter().map(|(_, t)| t).chain(&sig.results) {
+                    if !ty.starts_with('?') {
+                        pending.extend(ty.split("[#").skip(1).filter_map(|part| {
+                            part.split_once(']').map(|(name, _)| name.to_owned())
+                        }));
+                    }
+                }
+            } else if let Some(info) = pkg.types.get(&symbol) {
+                pending.extend(
+                    info.embedded
+                        .iter()
+                        .filter(|t| !t.starts_with('?'))
+                        .map(|t| t.trim_start_matches('*').to_owned()),
+                );
+            }
+        }
+        for sig in pkg.funcs.values_mut() {
+            for ty in sig.args.iter_mut().map(|(_, t)| t).chain(&mut sig.results) {
+                while let Some(start) = ty.find("[#") {
+                    let Some((name, _)) = ty[start + 2..].split_once(']') else {
+                        break;
+                    };
+                    let Some(size) = pkg.lengths.get(name) else {
+                        ty.insert(0, '?');
+                        break;
+                    };
+                    ty.replace_range(start + 1..start + 2 + name.len(), size);
+                }
+            }
+        }
+        Ok(pkg)
+    }
+}
+
+pub struct Imports<'a> {
+    pub index: &'a Index,
+    pub aliases: BTreeMap<String, String>,
+}
+
+impl Imports<'_> {
+    pub fn render(&mut self, symbol: &str) -> Result<String, String> {
+        let mut rendered = String::new();
+        for part in symbol.split_inclusive(['[', ']', '*']) {
+            if part.ends_with(['[', ']', '*']) {
+                let (name, delimiter) = part.split_at(part.len() - 1);
+                rendered.push_str(&self.render_name(name)?);
+                rendered.push_str(delimiter);
+            } else {
+                rendered.push_str(&self.render_name(part)?);
+            }
+        }
+        Ok(rendered)
+    }
+
+    fn render_name(&mut self, symbol: &str) -> Result<String, String> {
+        let Some((path, name)) = symbol.rsplit_once('.') else {
+            return Ok(symbol.into());
+        };
+        if !name.starts_with(char::is_uppercase) {
+            return Err(format!("unexported symbol: {symbol}"));
+        }
+        if !self.aliases.contains_key(path) {
+            let package = &self.index.sources[path].name;
+            let mut alias = package.clone();
+            let mut i = 2;
+            while self.aliases.values().any(|a| a == &alias) {
+                alias = format!("{package}{i}");
+                i += 1;
+            }
+            self.aliases.insert(path.to_owned(), alias);
+        }
+        Ok(format!("{}.{name}", self.aliases[path]))
+    }
+}

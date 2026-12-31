@@ -1,0 +1,102 @@
+<h1 align="center">rs-wire</h1>
+
+<p align="center">用 Rust 编写的 Go 依赖注入代码生成器，支持常用的 Google Wire 声明。</p>
+
+<p align="center">
+  <a href="#安装">安装</a> · <a href="#使用">使用</a> · <a href="#性能基准">性能基准</a> · <a href="#兼容范围">兼容范围</a> · <a href="#验证">验证</a>
+</p>
+
+## 安装
+
+从源码安装需要 Rust stable、Cargo 和 C 编译器。运行时需要 Go SDK，确保 `go` 和 `gofmt` 在 `PATH` 中。
+
+~~~sh
+cargo install --locked --git https://github.com/MZmiao/rs-wire.git rs-wire
+rs-wire --version
+~~~
+
+## 使用
+
+在已有 [Google Wire](https://github.com/google/wire) 声明的 Go 项目中运行。保留项目对 `github.com/google/wire` 的依赖，生成时无需安装 `wire` 命令。
+
+> [!IMPORTANT]
+> 生成成功后，rs-wire 会覆盖目标包的 `wire_gen.go`。首次试用前先保存现有文件，生成后检查差异并运行包测试。
+
+~~~sh
+# 在包含注入器的目录中
+rs-wire
+go test .
+
+# 或从模块根目录指定单个包
+rs-wire ./cmd/server
+go test ./cmd/server
+~~~
+
+[同包示例](tests/shared/wire.go) · [跨包注入](tests/cross/wire.go) · [接口绑定](tests/bind/wire.go) · [复合类型](tests/composite/wire.go)
+
+## 性能基准
+
+在一个含 **3 个注入入口、30 次构造函数调用** 的 Go 包中，rs-wire 的生成耗时中位数为 **370 毫秒**，Google Wire 在同一任务上耗时约为其 **7.68 倍**。进程树的峰值 RSS 中位数降低 **95.7%**。
+
+| 指标 | Google Wire v0.7.0 | rs-wire 0.1.0 | 降幅 |
+| --- | ---: | ---: | ---: |
+| 生成耗时 | 2.840 秒 | 0.370 秒 | 87.0% |
+| 峰值 RSS | 1,112.92 MiB | 47.56 MiB | 95.7% |
+| CPU 时间 | 5.097 秒 | 0.446 秒 | 91.3% |
+
+[七轮逐次测量数据](docs/benchmark.csv) · 表中数值为中位数，降幅按未舍入数据计算。
+
+### 测量方法
+
+- **环境**：Apple M1 Pro，8 核，16 GiB，macOS arm64，Go 1.24.6，Rust 1.101.0。rs-wire 使用 Release 构建。两边均设置 `GOMAXPROCS=2` 和 `GOMEMLIMIT=2560MiB`。
+- **流程**：保留 Go 和系统缓存，预热后交替串行运行，每款工具各 7 次。每次先移除副本中的生成文件，再启动新进程。计时包含包加载、生成和写盘，排除编译工具及测试的时间。
+- **波动**：Google Wire 耗时 2.640 至 2.943 秒，rs-wire 耗时 0.357 至 0.385 秒。约每 5 毫秒采样一次进程组 RSS，包含 `go list` 等子进程。采样可能错过短时峰值，共享页可能重复计数。
+- **校验**：两份生成代码均通过该包的测试。每轮核对构造函数名称和调用顺序，并检查同一工具的输出是否稳定。样本源码未公开，仓库内的示例用于功能验证。
+
+### 性能提示
+
+rs-wire 通过 `go list -deps -tags=wireinject` 获取包元数据，再用 tree-sitter-go 解析入口包和依赖注入涉及的源码。本次采样中，rs-wire 的进程树内存峰值出现在 `go list` 运行期间。
+
+> [!NOTE]
+> 以上结果来自单个包的预热测试。项目规模、依赖图和 Go 缓存状态都会影响结果。rs-wire 只检查部分 Go 类型规则，两款工具的检查范围有差异。评估自己的项目时，请使用 Release 构建，并先确认两份生成代码都通过测试。
+
+## 兼容范围
+
+支持同包普通函数、跨包导出函数、命名类型、指针、Map、切片和定长数组、注入器参数、嵌套 `wire.NewSet`、多个入口，以及构造函数返回的 `func()` 和 `error`。每次注入按类型复用实例，失败时逆序释放已创建的资源。
+
+跨包类型按完整导入路径、类型名和指针层数匹配。同一个包在不同文件里可以有不同别名。两个导入包同名时，生成器会给后一个包的别名追加数字。仅用于组织集合的包不会出现在生成文件的导入列表里。
+
+### 复合类型
+
+构造函数和注入器的参数、返回值可以嵌套组合，例如 `map[string]client.Conn`、`map[keys.Key][]*model.Client` 和 `*[2][]*model.Client`。Map 键和值分别按声明包解析，导入别名不影响类型匹配。
+
+数组长度支持整数文字和直接赋整数值的包级常量。例如 `const Width = 2` 时，`[Width]int` 和 `[2]int` 匹配，`[3]int` 是另一种类型。暂不计算 `iota` 和 `[1+1]int` 等常量表达式。通道、匿名结构体和一般函数类型尚未支持。
+
+### 接口绑定
+
+在注入入口或嵌套的 `wire.NewSet` 中使用 `wire.Bind(new(Reader), new(*Client))`。值类型用 `new(Client)`。绑定所在集合必须提供对应的具体类型，入口也可以使用注入器参数。接口和具体类型共用同一实例，清理函数只执行一次。
+
+生成器检查命名接口、方法签名、指针和值接收者，以及常见的嵌入方法。复杂的嵌入歧义、类型别名等仍需由 Go 编译器验证。
+
+当前不做完整 Go 类型检查。`wire.Struct`、`wire.Value`、泛型、类型别名解析和复制注入文件中的其他声明尚未实现。请把普通声明放在正常构建也会编译的文件中。同一入口包里只要有一个注入器依赖不支持的表达式，整个包就会生成失败。
+
+## 验证
+
+以下脚本在临时目录中运行。原版对照需要 Google Wire v0.7.0，错误用例需要 ripgrep。
+
+~~~sh
+cargo build --locked
+sh tests/check.sh "$(command -v wire)"
+sh tests/check.sh
+sh tests/check.sh "$(command -v wire)" cross
+sh tests/check.sh target/debug/rs-wire cross
+sh tests/check.sh "$(command -v wire)" bind
+sh tests/check.sh target/debug/rs-wire bind
+sh tests/check.sh "$(command -v wire)" composite
+sh tests/check.sh target/debug/rs-wire composite
+sh tests/bind-errors.sh "$(command -v wire)"
+sh tests/bind-errors.sh
+sh tests/errors.sh
+~~~
+
+前四组命令分别使用原版 Wire 和 rs-wire 运行同包、跨包、接口绑定和复合类型测试。跨包样本包含两个同名 client 包、嵌套集合、共享依赖和失败回滚。绑定错误脚本检查错误绑定是否被拒绝、失败时原文件是否保留。最后一条检查缺失依赖、重复注册、循环依赖、数组长度不匹配和不支持的常量表达式，并核对失败时原文件保持不变。
