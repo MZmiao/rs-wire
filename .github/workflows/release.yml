@@ -1,0 +1,117 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  GOMAXPROCS: '2'
+  GOMEMLIMIT: 2560MiB
+  CARGO_BUILD_JOBS: '2'
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: Check release version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Test Go launcher
+        run: |
+          go test -p=2 ./...
+          go install ./cmd/rs-wire
+      - name: Check Rust generator
+        run: |
+          rustup update stable --no-self-update
+          cargo +stable fmt --check
+          cargo +stable build --locked
+          for fixture in shared cross bind composite; do
+            sh tests/check.sh target/debug/rs-wire "$fixture"
+          done
+          if ! command -v rg; then sudo apt-get update && sudo apt-get install -y ripgrep; fi
+          sh tests/errors.sh
+          sh tests/bind-errors.sh
+
+  build:
+    needs: verify
+    if: github.event_name == 'push' && !github.event.deleted
+    strategy:
+      max-parallel: 1
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            asset: rs-wire-linux-amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: rs-wire-linux-arm64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            asset: rs-wire-darwin-arm64
+          - runner: macos-15
+            target: x86_64-apple-darwin
+            asset: rs-wire-darwin-amd64
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            asset: rs-wire-windows-amd64.exe
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build native generator
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          rustup update stable --no-self-update
+          rustup target add --toolchain stable "$TARGET"
+          cargo +stable build --release --locked --target "$TARGET"
+          ext=''
+          if [[ "$ASSET" == *.exe ]]; then ext=.exe; fi
+          mkdir dist
+          cp "target/$TARGET/release/rs-wire$ext" "dist/$ASSET"
+          if [[ "$TARGET" != x86_64-apple-darwin ]]; then "dist/$ASSET" --version; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish verified assets
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum rs-wire-darwin-{amd64,arm64} rs-wire-linux-{amd64,arm64} rs-wire-windows-amd64.exe > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "rs-wire $GITHUB_REF_NAME" --generate-notes rs-wire-* SHA256SUMS

@@ -8,7 +8,31 @@
 
 ## 安装
 
-从源码安装需要 Rust stable、Cargo 和 C 编译器。运行时需要 Go SDK，确保 `go` 和 `gofmt` 在 `PATH` 中。
+运行时需要 Go SDK。确保 `go` 和 `gofmt` 在 `PATH` 中。
+
+### 通过 Go 安装
+
+[首个正式版本](https://github.com/MZmiao/rs-wire/releases) 发布后，使用 Go 1.22 或更新版本安装启动器：
+
+~~~sh
+go install github.com/MZmiao/rs-wire/cmd/rs-wire@latest
+rs-wire --version
+rs-wire --help
+~~~
+
+将 `go env GOBIN` 指向的目录加入 `PATH`。如果该值为空，使用 `$(go env GOPATH)/bin`。固定版本时将 `@latest` 换成已发布的标签，例如 `@v0.1.0`。
+
+`--version` 离线显示启动器对应的版本。首次运行 `--help` 或生成代码时，启动器从 GitHub Releases 下载同版本的原生程序，按 `SHA256SUMS` 校验后存入系统用户缓存目录下的 `rs-wire/<版本>/`。再次运行直接使用缓存。生成代码时，Go 仍需能解析项目依赖。
+
+| 系统 | 预构建目标 |
+| --- | --- |
+| Linux（GNU） | amd64、arm64 |
+| macOS | Intel、Apple Silicon |
+| Windows | amd64 |
+
+### 通过 Cargo 安装
+
+使用 Rust stable、Cargo 和 C 编译器直接构建原生程序。选择此方式时无需 Go 启动器。
 
 ~~~sh
 cargo install --locked --git https://github.com/MZmiao/rs-wire.git rs-wire
@@ -85,6 +109,7 @@ rs-wire 通过 `go list -deps -tags=wireinject` 获取包元数据，再用 tree
 以下脚本在临时目录中运行。原版对照需要 Google Wire v0.7.0，错误用例需要 ripgrep。
 
 ~~~sh
+go test -p=2 ./cmd/rs-wire
 cargo build --locked
 sh tests/check.sh "$(command -v wire)"
 sh tests/check.sh
@@ -99,4 +124,10 @@ sh tests/bind-errors.sh
 sh tests/errors.sh
 ~~~
 
-前四组命令分别使用原版 Wire 和 rs-wire 运行同包、跨包、接口绑定和复合类型测试。跨包样本包含两个同名 client 包、嵌套集合、共享依赖和失败回滚。绑定错误脚本检查错误绑定是否被拒绝、失败时原文件是否保留。最后一条检查缺失依赖、重复注册、循环依赖、数组长度不匹配和不支持的常量表达式，并核对失败时原文件保持不变。
+四组生成对照命令分别使用原版 Wire 和 rs-wire 运行同包、跨包、接口绑定和复合类型测试。跨包样本包含两个同名 client 包、嵌套集合、共享依赖和失败回滚。绑定错误脚本检查错误绑定是否被拒绝、失败时原文件是否保留。最后一条检查缺失依赖、重复注册、循环依赖、数组长度不匹配和不支持的常量表达式，并核对失败时原文件保持不变。
+
+## 发布流程
+
+[GitHub Actions](https://github.com/MZmiao/rs-wire/actions/workflows/release.yml) 在拉取请求中验证启动器和生成器。推送到 `main` 后还会按平台构建原生程序，供维护者检查。
+
+发布前，确保 `Cargo.toml` 与 `Cargo.lock` 中的项目版本一致，并确认目标提交的构建通过。推送对应的正式版本标签（`v主版本.次版本.修订号`）后，工作流核对版本，重新测试并构建五个平台。所有构建成功后，发布任务将可执行文件和 `SHA256SUMS` 一起上传到 GitHub Releases。
