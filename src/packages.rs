@@ -81,28 +81,43 @@ impl Index {
                 for file in &source.files {
                     let src = fs::read_to_string(source.dir.join(file))
                         .map_err(|e| format!("{path}/{file}: {e}"))?;
-                    parse::parse(&mut pkg, &mut parser, &src, self, path)
+                    parse::parse(&mut pkg, &mut parser, &src, self, path, file)
                         .map_err(|e| format!("{path}/{file}: {e}"))?;
                 }
             }
             let mut enqueue = |set: &parse::Members| {
                 pending.extend(set.providers.iter().cloned());
                 pending.extend(set.structs.iter().map(|s| s.ty.clone()));
+                pending.extend(
+                    set.projections
+                        .iter()
+                        .map(|s| s.ty.trim_start_matches('*').to_owned()),
+                );
+                for value in &set.values {
+                    pending.extend(value.interface.iter().cloned());
+                    if let Some(name) = value.ty.dependency() {
+                        pending.push(name.to_owned());
+                    }
+                }
                 for binding in &set.bindings {
                     pending.push(binding.interface.clone());
                     pending.push(binding.concrete.trim_start_matches('*').to_owned());
                 }
             };
             if symbol.is_empty() {
-                for (_, set) in &pkg.injectors {
-                    enqueue(set);
+                for injector in &pkg.injectors {
+                    enqueue(&injector.set);
                 }
-                pending.extend(pkg.injectors.iter().map(|(name, _)| name.clone()));
+                pending.extend(pkg.injectors.iter().map(|i| i.name.clone()));
             } else if let Some(set) = pkg.sets.get(&symbol) {
                 enqueue(set.as_ref().map_err(Clone::clone)?);
             } else if let Some(sig) = pkg.funcs.get(&symbol) {
                 for ty in sig.args.iter().map(|(_, t)| t).chain(&sig.results) {
                     pending.extend(array_constants(ty));
+                }
+            } else if let Some(var) = pkg.variables.get(&symbol) {
+                if let Some(name) = var.dependency() {
+                    pending.push(name.into());
                 }
             } else if let Some(info) = pkg.types.get(&symbol) {
                 for field in info.fields.iter().flatten().filter(|f| !f.ignored) {
@@ -138,6 +153,14 @@ impl Index {
                 ty.replace_range(start + 1..start + 2 + name.len(), size);
             }
         }
+        for field in pkg
+            .types
+            .values_mut()
+            .filter_map(|t| t.fields.as_mut())
+            .flatten()
+        {
+            field.address = format!("*{}", field.ty);
+        }
         Ok(pkg)
     }
 }
@@ -151,6 +174,7 @@ fn array_constants(ty: &str) -> impl Iterator<Item = String> + '_ {
 pub struct Imports<'a> {
     pub index: &'a Index,
     pub aliases: BTreeMap<String, String>,
+    pub names: crate::names::Names,
 }
 
 impl Imports<'_> {
@@ -177,12 +201,7 @@ impl Imports<'_> {
         }
         if !self.aliases.contains_key(path) {
             let package = &self.index.sources[path].name;
-            let mut alias = package.clone();
-            let mut i = 2;
-            while self.aliases.values().any(|a| a == &alias) {
-                alias = format!("{package}{i}");
-                i += 1;
-            }
+            let alias = self.names.claim(package);
             self.aliases.insert(path.to_owned(), alias);
         }
         Ok(format!("{}.{name}", self.aliases[path]))

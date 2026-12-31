@@ -12,7 +12,7 @@
 
 ### 通过 Go 安装
 
-[首个正式版本](https://github.com/MZmiao/rs-wire/releases) 发布后，使用 Go 1.22 或更新版本安装启动器：
+使用 Go 1.22 或更新版本安装[正式版本](https://github.com/MZmiao/rs-wire/releases)的启动器：
 
 ~~~sh
 go install github.com/MZmiao/rs-wire/cmd/rs-wire@latest
@@ -20,7 +20,7 @@ rs-wire --version
 rs-wire --help
 ~~~
 
-将 `go env GOBIN` 指向的目录加入 `PATH`。如果该值为空，使用 `$(go env GOPATH)/bin`。固定版本时将 `@latest` 换成已发布的标签，例如 `@v0.1.1`。
+将 `go env GOBIN` 指向的目录加入 `PATH`。如果该值为空，使用 `$(go env GOPATH)/bin`。固定版本时将 `@latest` 换成已发布的标签，例如 `@v0.1.2`。
 
 `--version` 离线显示启动器对应的版本。首次运行 `--help` 或生成代码时，启动器从 GitHub Releases 下载同版本的原生程序，按 `SHA256SUMS` 校验后存入系统用户缓存目录下的 `rs-wire/<版本>/`。再次运行直接使用缓存。生成代码时，Go 仍需能解析项目依赖。
 
@@ -58,6 +58,14 @@ go test ./cmd/server
 
 [同包示例](tests/shared/wire.go) · [跨包注入](tests/cross/wire.go) · [接口绑定](tests/bind/wire.go) · [复合类型](tests/composite/wire.go) · [结构体注入](tests/struct/wire.go)
 
+### 生成文件风格
+
+从 `v0.1.2` 起，以 Google Wire v0.7.0 的输出为对照。生成文件沿用原版文件头、构建标签、导入分组、注入器注释和 `//go:generate` 指令。运行 `go generate` 仍会调用 Google Wire；要使用 Rust 生成器，请直接执行 `rs-wire`。
+
+生成器还会保留匿名导入，复制注入文件里的普通函数、方法、类型、常量和变量。没有注入器时，命令成功退出并保留原文件。需要自定义文件头时运行 `rs-wire -header_file ./header.txt ./cmd/server`。
+
+`v0.1.2` 通过了 [Google Wire v0.7.0 官方测试集](https://github.com/google/wire/tree/v0.7.0/internal/wire/testdata) 的 70 个案例。42 个正例的生成文件逐字节一致，另一个正例无需生成文件。43 个正例的运行输出一致，27 个反例均返回错误并保留已有文件。错误文案不要求逐字一致。
+
 ## 性能基准
 
 在一个含 **3 个注入入口、30 次构造函数调用** 的 Go 包中，rs-wire 的生成耗时中位数为 **370 毫秒**，Google Wire 在同一任务上耗时约为其 **7.68 倍**。进程树的峰值 RSS 中位数降低 **95.7%**。
@@ -94,7 +102,7 @@ rs-wire 通过 `go list -deps -tags=wireinject` 获取包元数据，再用 tree
 
 构造函数和注入器的参数、返回值可以嵌套组合，例如 `map[string]client.Conn`、`map[keys.Key][]*model.Client` 和 `*[2][]*model.Client`。Map 键和值分别按声明包解析，导入别名不影响类型匹配。
 
-数组长度支持整数文字和直接赋整数值的包级常量。例如 `const Width = 2` 时，`[Width]int` 和 `[2]int` 匹配，`[3]int` 是另一种类型。暂不计算 `iota` 和 `[1+1]int` 等常量表达式。通道、匿名结构体和一般函数类型尚未支持。
+数组长度支持整数文字和直接赋整数值的包级常量。例如 `const Width = 2` 时，`[Width]int` 和 `[2]int` 匹配，`[3]int` 是另一种类型。暂不计算 `iota` 和 `[1+1]int` 等常量表达式。支持空结构体 `struct{}` 和可变参数 `...T`。通道、带字段的匿名结构体和一般函数类型尚未支持。
 
 ### 接口绑定
 
@@ -113,9 +121,21 @@ wire.Struct(new(Config), "Host", "Port") // 只注入列出的字段
 
 同一个声明可提供 `Config` 和 `*Config`。全字段注入跳过带 `wire:"-"` 标签的字段。按名选择时，未选字段保留零值。跨包注入只能选择导出字段。所选字段的类型必须互不相同，依赖的实例和清理函数由当前注入器复用。
 
+### 值注入与字段提取
+
+~~~go
+wire.Value("localhost")
+wire.InterfaceValue(new(io.Reader), strings.NewReader("hello"))
+wire.FieldsOf(new(*Config), "Host", "Port")
+~~~
+
+- `wire.Value` 支持常见字面量、包级变量、命名类型转换、结构体字面量及其指针。生成器会把表达式写入包级变量，在包初始化时求值。接口类型使用 `wire.InterfaceValue`。
+- `wire.FieldsOf(new(Config), "Host")` 提供字段值。使用 `new(*Config)` 时还可以提供该字段的地址。父结构体必须来自注入器参数或其他 Provider。
+- 注入函数体应只包含一次 `wire.Build(...)` 或 `panic(wire.Build(...))`，后面可以有一条 `return`。非法声明会在写入文件前报错。
+
 ### 其他限制
 
-当前不做完整 Go 类型检查。`wire.Value`、泛型、类型别名解析和复制注入文件中的其他声明尚未实现。请把普通声明放在正常构建也会编译的文件中。同一入口包里只要有一个注入器依赖不支持的表达式，整个包就会生成失败。
+当前版本按语法和已加载的声明推导类型，不能代替完整的 Go 类型检查。泛型、类型别名、复杂表达式和嵌套变量遮蔽仍可能与原版有差异。生成后请运行目标包的测试。
 
 ## 验证
 
@@ -124,6 +144,9 @@ wire.Struct(new(Config), "Host", "Port") // 只注入列出的字段
 ~~~sh
 go test -p=2 ./cmd/rs-wire
 cargo build --locked
+sh tests/style.sh
+sh tests/upstream.sh
+sh tests/check.sh target/debug/rs-wire sideeffect
 sh tests/check.sh "$(command -v wire)"
 sh tests/check.sh
 sh tests/check.sh "$(command -v wire)" cross
@@ -139,7 +162,9 @@ sh tests/bind-errors.sh
 sh tests/errors.sh
 ~~~
 
-五组生成对照命令分别使用原版 Wire 和 rs-wire 运行同包、跨包、接口绑定、复合类型和结构体注入测试。跨包样本包含两个同名 client 包、嵌套集合、共享依赖和失败回滚。绑定错误脚本检查错误绑定是否被拒绝、失败时原文件是否保留。最后一条检查缺失依赖、重复注册、循环依赖、数组长度不匹配和不支持的常量表达式，并核对失败时原文件保持不变。
+`tests/upstream.sh` 从 Go 模块缓存读取 Google Wire v0.7.0 官方测试集。43 个正例核对生成文件和程序输出（含一个不产生文件的案例），27 个反例检查错误退出和原文件保留，不要求诊断文案相同。`sideeffect` 另行验证匿名导入触发的注册逻辑。
+
+`tests/style.sh` 在六组样本中逐字节比较两款工具独立生成的 `wire_gen.go`。五组生成对照命令分别使用原版 Wire 和 rs-wire 运行同包、跨包、接口绑定、复合类型和结构体注入测试。跨包样本包含两个同名 client 包、嵌套集合、共享依赖和失败回滚。绑定错误脚本检查错误绑定是否被拒绝、失败时原文件是否保留。最后一条检查缺失依赖、重复注册、循环依赖、数组长度不匹配和不支持的常量表达式，并核对失败时原文件保持不变。
 
 ## 发布流程
 

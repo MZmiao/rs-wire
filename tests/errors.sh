@@ -66,3 +66,24 @@ sed 's/n int/n int, c *Config/;s/FIELD/A/' input > wire.go
 reject 'duplicate provider'
 sed 's/n int//;s/FIELD/A/' input > wire.go
 reject 'missing provider'
+cat > wire.go <<'EOF_GO'
+//go:build wireinject
+
+package shared
+import "github.com/google/wire"
+type S struct { N int }
+func bad(n int) *S { panic(wire.Build(wire.Struct(new(*S), "*"))) }
+EOF_GO
+reject 'not a struct'
+cat > wire.go <<'EOF_GO'
+//go:build wireinject
+
+package shared
+import "github.com/google/wire"
+func text() string {return "x"}
+func extra() int {return 1}
+func bad() string {panic(wire.Build(text,extra))}
+EOF_GO
+reject 'unused provider'
+sed 's/text,extra/text,wire.Value(42)/' wire.go > temp && mv temp wire.go
+reject 'unused value'
