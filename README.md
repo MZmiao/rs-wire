@@ -20,7 +20,7 @@ rs-wire --version
 rs-wire --help
 ~~~
 
-将 `go env GOBIN` 指向的目录加入 `PATH`。如果该值为空，使用 `$(go env GOPATH)/bin`。固定版本时将 `@latest` 换成已发布的标签，例如 `@v0.3.0`。
+将 `go env GOBIN` 指向的目录加入 `PATH`。如果该值为空，使用 `$(go env GOPATH)/bin`。固定版本时将 `@latest` 换成已发布的标签，例如 `@v0.3.1`。
 
 `--version` 离线显示启动器对应的版本。首次运行 `--help` 或生成代码时，启动器从 GitHub Releases 下载同版本的原生程序，按 `SHA256SUMS` 校验后存入系统用户缓存目录下的 `rs-wire/<版本>/`。再次运行直接使用缓存。生成代码时，Go 仍需能解析项目依赖。
 
@@ -54,7 +54,13 @@ go test .
 # 或从模块根目录指定单个包
 rs-wire ./cmd/server
 go test ./cmd/server
+
+# 从 v0.3.1 起支持多个包、Go 导入路径和递归模式
+rs-wire ./cmd/... ./internal/... ./pkg/...
+rs-wire gen -header_file ./header.txt ./cmd/... ./internal/...
 ~~~
+
+多包模式通过 `go list -tags=wireinject` 展开，按目录串行生成，重叠模式只处理一次。没有注入器的包会跳过。模式加载出错时终止；单包生成失败时保留该包原文件，继续处理其余包并最终返回非零状态。
 
 [同包示例](tests/shared/wire.go) · [跨包注入](tests/cross/wire.go) · [接口绑定](tests/bind/wire.go) · [复合类型](tests/composite/wire.go) · [结构体注入](tests/struct/wire.go)
 
@@ -91,7 +97,7 @@ RS_WIRE_L2=off rs-wire ./cmd/server
 
 生成器还会保留匿名导入，复制注入文件里的普通函数、方法、类型、常量和变量。没有注入器时，命令成功退出并保留原文件。需要自定义文件头时运行 `rs-wire -header_file ./header.txt ./cmd/server`。
 
-`v0.3.0` 通过了 [Google Wire v0.7.0 官方测试集](https://github.com/google/wire/tree/v0.7.0/internal/wire/testdata) 的 70 个案例。42 个正例的生成文件逐字节一致，另一个正例无需生成文件。43 个正例的运行输出一致，27 个反例均返回错误并保留已有文件。错误文案不要求逐字一致。
+`v0.3.1` 通过了 [Google Wire v0.7.0 官方测试集](https://github.com/google/wire/tree/v0.7.0/internal/wire/testdata) 的 70 个案例。42 个正例的生成文件逐字节一致，另一个正例无需生成文件。43 个正例的运行输出一致，27 个反例均返回错误并保留已有文件。错误文案不要求逐字一致。
 
 ## 性能基准
 
@@ -184,23 +190,26 @@ wire.FieldsOf(new(*Config), "Host", "Port")
 ~~~sh
 go test -p=2 ./cmd/rs-wire
 cargo build --locked
+# 如果 wire 已是 rs-wire 的软链接，请将 WIRE_BIN 指向原版 Wire
+export WIRE_BIN="${WIRE_BIN:-$(command -v wire)}"
 sh tests/style.sh
+sh tests/multi.sh
 sh tests/cache.sh
 sh tests/metadata.sh
 sh tests/result.sh
 sh tests/upstream.sh
 sh tests/check.sh target/debug/rs-wire sideeffect
-sh tests/check.sh "$(command -v wire)"
+sh tests/check.sh "$WIRE_BIN"
 sh tests/check.sh
-sh tests/check.sh "$(command -v wire)" cross
+sh tests/check.sh "$WIRE_BIN" cross
 sh tests/check.sh target/debug/rs-wire cross
-sh tests/check.sh "$(command -v wire)" bind
+sh tests/check.sh "$WIRE_BIN" bind
 sh tests/check.sh target/debug/rs-wire bind
-sh tests/check.sh "$(command -v wire)" composite
+sh tests/check.sh "$WIRE_BIN" composite
 sh tests/check.sh target/debug/rs-wire composite
-sh tests/check.sh "$(command -v wire)" struct
+sh tests/check.sh "$WIRE_BIN" struct
 sh tests/check.sh target/debug/rs-wire struct
-sh tests/bind-errors.sh "$(command -v wire)"
+sh tests/bind-errors.sh "$WIRE_BIN"
 sh tests/bind-errors.sh
 sh tests/errors.sh
 ~~~
