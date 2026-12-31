@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp -R tests/cross/. "$work/"
 cd "$work"
-export GOWORK=off GOMAXPROCS=2 GOMEMLIMIT=2560MiB RS_WIRE_CACHE_DIR="$work/cache" RS_WIRE_CACHE_STATS=1
+export RS_WIRE_L3=off GOWORK=off GOMAXPROCS=2 GOMEMLIMIT=2560MiB RS_WIRE_CACHE_DIR="$work/cache" RS_WIRE_CACHE_STATS=1
 go mod init example.org/shared
 go mod edit -require=github.com/google/wire@v0.7.0
 go mod download github.com/google/wire

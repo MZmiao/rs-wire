@@ -109,11 +109,18 @@ fn hash_config(path: &Path, h: &mut DefaultHasher) -> io::Result<()> {
     Ok(())
 }
 
-fn fingerprint(
-    index: &Index,
-    env: &Environment,
-    scanned: &mut HashMap<PathBuf, u64>,
-) -> io::Result<u64> {
+#[derive(Default)]
+struct Scan {
+    dirs: HashMap<PathBuf, Fingerprint>,
+}
+
+#[derive(Clone, Copy)]
+struct Fingerprint {
+    graph: u64,
+    source: u64,
+}
+
+fn fingerprint(index: &Index, env: &Environment, scan: &mut Scan) -> io::Result<Fingerprint> {
     let mut configs = env.configs.clone();
     let mut dirs = BTreeSet::new();
     for source in index.sources.values() {
@@ -141,23 +148,29 @@ fn fingerprint(
             }
         }
     }
+    let mut source = DefaultHasher::new();
     for dir in dirs {
         dir.hash(&mut hash);
-        let value = match scanned.get(dir) {
+        let value = match scan.dirs.get(dir) {
             Some(value) => *value,
             None => {
                 let value = directory_digest(dir)?;
-                scanned.insert(dir.clone(), value);
+                scan.dirs.insert(dir.clone(), value);
                 value
             }
         };
-        value.hash(&mut hash);
+        value.graph.hash(&mut hash);
+        value.source.hash(&mut source);
     }
-    Ok(hash.finish())
+    Ok(Fingerprint {
+        graph: hash.finish(),
+        source: source.finish(),
+    })
 }
 
-fn directory_digest(dir: &Path) -> io::Result<u64> {
+fn directory_digest(dir: &Path) -> io::Result<Fingerprint> {
     let mut hash = DefaultHasher::new();
+    let mut source = DefaultHasher::new();
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -180,8 +193,12 @@ fn directory_digest(dir: &Path) -> io::Result<u64> {
         }
         file.hash(&mut hash);
         head.hash(&mut hash);
+        data.hash(&mut source);
     }
-    Ok(hash.finish())
+    Ok(Fingerprint {
+        graph: hash.finish(),
+        source: source.finish(),
+    })
 }
 
 // 只在确认遇到顶层声明时截断。非标准排版保守地多比较源码。
@@ -207,42 +224,68 @@ fn metadata_part(data: &[u8]) -> &[u8] {
     data
 }
 
-fn cached(slot: &Path, env: &Environment, scanned: &mut HashMap<PathBuf, u64>) -> Option<Index> {
-    let snapshot: Graph = serde_json::from_slice(&fs::read(slot).ok()?).ok()?;
-    (snapshot.environment == env.key
-        && snapshot.inputs == fingerprint(&snapshot.index, env, scanned).ok()?)
-    .then_some(snapshot.index)
+pub struct Loaded {
+    pub index: Index,
+    pub result_key: Option<u64>,
 }
 
-pub fn load(dir: &Path, cache: &Cache) -> Result<Index, Box<dyn std::error::Error>> {
+impl Loaded {
+    fn new(index: Index, env: &Environment, inputs: Fingerprint) -> Self {
+        let key = digest((env.key, inputs.graph, inputs.source));
+        Self {
+            index,
+            result_key: Some(key),
+        }
+    }
+}
+
+fn cached(slot: &Path, env: &Environment, scan: &mut Scan) -> Option<Loaded> {
+    let snapshot: Graph = serde_json::from_slice(&fs::read(slot).ok()?).ok()?;
+    if snapshot.environment != env.key {
+        return None;
+    }
+    let inputs = fingerprint(&snapshot.index, env, scan).ok()?;
+    if inputs.graph != snapshot.inputs {
+        return None;
+    }
+    Some(Loaded::new(snapshot.index, env, inputs))
+}
+
+pub fn load(dir: &Path, cache: &Cache) -> Result<Loaded, Box<dyn std::error::Error>> {
     let key = dir.canonicalize()?;
     let Some((slot, env)) = cache
         .metadata_path(&key)
         .and_then(|p| Some((p, Environment::read(dir)?)))
     else {
-        return Index::list(dir);
+        return Ok(Loaded {
+            index: Index::list(dir)?,
+            result_key: None,
+        });
     };
     // 包图失效后只扫描新加入的目录，复用本轮已有的目录指纹。
-    let mut scanned = HashMap::new();
-    let cached = cached(&slot, &env, &mut scanned);
+    let mut scan = Scan::default();
+    let cached = cached(&slot, &env, &mut scan);
     if env::var_os("RS_WIRE_CACHE_STATS").is_some_and(|v| v == "1") {
         eprintln!(
             "rs-wire: metadata {}",
             if cached.is_some() { "hit" } else { "miss" }
         );
     }
-    if let Some(index) = cached {
-        return Ok(index);
+    if let Some(loaded) = cached {
+        return Ok(loaded);
     }
     let index = Index::list(dir)?;
-    if let Ok(inputs) = fingerprint(&index, &env, &mut scanned) {
+    if let Ok(inputs) = fingerprint(&index, &env, &mut scan) {
         let graph = Graph {
             environment: env.key,
-            inputs,
+            inputs: inputs.graph,
             index,
         };
         cache::store(&slot, &graph);
-        return Ok(graph.index);
+        return Ok(Loaded::new(graph.index, &env, inputs));
     }
-    Ok(index)
+    Ok(Loaded {
+        index,
+        result_key: None,
+    })
 }

@@ -38,7 +38,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let dir = Path::new(dir);
     let mut cache = cache::Cache::new();
-    let index = metadata::load(dir, &cache)?;
+    let metadata::Loaded { index, result_key } = metadata::load(dir, &cache)?;
+    let path = dir.join("wire_gen.go");
+    let result = result_key.and_then(|key| cache.result(dir, key, &header));
+    if let Some(entry) = &result {
+        if let Some(bytes) = entry.read() {
+            return publish(&path, &bytes);
+        }
+    }
     let pkg = index.load(&mut cache)?;
     if pkg.injectors.is_empty() {
         return Ok(());
@@ -53,12 +60,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !formatted.status.success() {
         return Err("gofmt failed".into());
     }
-    let path = dir.join("wire_gen.go");
-    if fs::read(&path).is_ok_and(|data| data == formatted.stdout) {
+    publish(&path, &formatted.stdout)?;
+    if let Some(entry) = result {
+        entry.store(&formatted.stdout);
+    }
+    Ok(())
+}
+
+fn publish(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    if fs::read(path).is_ok_and(|data| data == bytes) {
         eprintln!("rs-wire: unchanged {}", path.display());
         return Ok(());
     }
-    fs::write(&path, formatted.stdout)?;
+    fs::write(path, bytes)?;
     eprintln!("rs-wire: wrote {}", path.display());
     Ok(())
 }
